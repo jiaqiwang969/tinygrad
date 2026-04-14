@@ -1,9 +1,76 @@
 import itertools
 from tinygrad.codegen.opt import Opt, OptOps, KernelOptError
 from tinygrad.helpers import getenv, DEBUG, prod, NOLOCALS, TC_OPT, TC_SELECT, USE_TC, AMX, IMAGE
-from tinygrad.dtype import PtrDType, ImageDType
+from tinygrad.dtype import PtrDType, ImageDType, dtypes
 from tinygrad.uop.ops import Ops, resolve, AxisType
 from tinygrad.codegen.opt.postrange import Scheduler
+
+AMD_DUALMV_EXACT_48_128_5120_FAMILY: tuple[int, int, int] = (48, 128, 5120)
+
+def _contains_index(u) -> bool:
+  return any(x.op is Ops.INDEX for x in u.toposort())
+
+def _pick_divisor(size:int, choices:list[int]) -> int|None:
+  return next((amt for amt in choices if size % amt == 0), None)
+
+def _candidate_output_axes(k:Scheduler) -> list[int]:
+  candidate_output_rngs = set(k._globalizable_rngs()) | {r for r in k.ranges_of(AxisType.GLOBAL) if r in k._output_rngs()}
+  return [axis for axis in k.axes_of(AxisType.GLOBAL, AxisType.LOOP) if k.rngs[axis] in candidate_output_rngs]
+
+def _quantized_uint8_buffer_axes(k:Scheduler) -> list[int]:
+  return [idx for idx, buf in enumerate(k.bufs) if isinstance(buf.src[0].dtype, PtrDType) and buf.src[0].dtype.base.scalar() is dtypes.uint8]
+
+def _dual_output_quantized_meta(k:Scheduler) -> dict[str, object] | None:
+  output_axes = _candidate_output_axes(k)
+  quantized_buf_axes = _quantized_uint8_buffer_axes(k)
+  reduce_axes = k.axes_of(AxisType.GROUP_REDUCE, AxisType.REDUCE)
+  if len(output_axes) != 2 or len(quantized_buf_axes) == 0 or len(reduce_axes) != 1: return None
+  if not all(isinstance(k.full_shape[axis], int) for axis in [*output_axes, reduce_axes[0]]): return {"family_int": None}
+  ordered_output_axes = sorted(output_axes, key=lambda axis: k.full_shape[axis])
+  return {
+    "output_axes": ordered_output_axes,
+    "reduce_axes": reduce_axes,
+    "small_axis": ordered_output_axes[0],
+    "large_axis": ordered_output_axes[1],
+    "reduce_axis": reduce_axes[0],
+    "small_dim": k.full_shape[ordered_output_axes[0]],
+    "large_dim": k.full_shape[ordered_output_axes[1]],
+    "reduce_dim": k.full_shape[reduce_axes[0]],
+    "family_int": (k.full_shape[ordered_output_axes[0]], k.full_shape[ordered_output_axes[1]], k.full_shape[reduce_axes[0]]),
+  }
+
+def _amd_dualmv_shape_hints(meta:dict[str, object] | None) -> dict[str, object]:
+  family = meta.get("family_int") if meta is not None else None
+  if family != AMD_DUALMV_EXACT_48_128_5120_FAMILY or getenv("AMD_DUALMV_EXACT_48_128_5120_DISABLE", 0) != 0:
+    return {"enabled": False, "group": None, "local": None, "max_threads": None, "small_upcast": None, "large_upcast": None}
+  exact_small_upcast = getenv("AMD_DUALMV_EXACT_48_128_5120_SMALL_UPCAST", 0)
+  exact_large_upcast = getenv("AMD_DUALMV_EXACT_48_128_5120_LARGE_UPCAST", 0)
+  return {
+    "enabled": True,
+    "group": 32,
+    "local": 8,
+    "max_threads": 256,
+    "small_upcast": 2 if exact_small_upcast == 0 else int(exact_small_upcast),
+    "large_upcast": 4 if exact_large_upcast == 0 else int(exact_large_upcast),
+  }
+
+def _amd_dualmv_policy(meta:dict[str, object] | None) -> dict[str, object]:
+  if meta is None: return {"enabled": False}
+  shape_hints = _amd_dualmv_shape_hints(meta)
+  requested_enabled = getenv("AMD_DUALMV", 0) != 0
+  generic_small_upcast = getenv("AMD_DUALMV_SMALL_UPCAST", 0)
+  generic_large_upcast = getenv("AMD_DUALMV_LARGE_UPCAST", 0)
+  if not requested_enabled and not shape_hints["enabled"]: return {"enabled": False}
+  return {
+    "enabled": True,
+    "group": getenv("AMD_DUALMV_GROUP", shape_hints["group"] or 32),
+    "local": getenv("AMD_DUALMV_LOCAL", shape_hints["local"] or 8),
+    "max_threads": getenv("AMD_DUALMV_MAX_THREADS", shape_hints["max_threads"] or 256),
+    "small_upcast": (int(generic_small_upcast) if generic_small_upcast != 0 else shape_hints["small_upcast"]),
+    "large_upcast": (int(generic_large_upcast) if generic_large_upcast != 0 else shape_hints["large_upcast"]),
+    "shape_default": shape_hints["enabled"] and not requested_enabled,
+  }
+
 
 def hand_coded_optimizations(k:Scheduler) -> Scheduler:
   # first try the tensor cores
@@ -80,6 +147,43 @@ def hand_coded_optimizations(k:Scheduler) -> Scheduler:
             if MV_BLOCKSIZE > 1: k.apply_opt(Opt(OptOps.LOCAL, global_idx, MV_BLOCKSIZE))
             if MV_ROWS_PER_THREAD > 1: k.apply_opt(Opt(OptOps.UPCAST, global_idx, MV_ROWS_PER_THREAD))
             return k
+
+  is_amd = k.ren is not None and k.ren.target.device == "AMD"
+  dualmv_meta = _dual_output_quantized_meta(k) if is_amd else None
+  dualmv_policy = _amd_dualmv_policy(dualmv_meta)
+  if is_amd and dualmv_policy["enabled"] and k.ren.has_local and k.ren.has_shared and \
+    k.reduceop is not None and k.reduceop.arg[0] is Ops.ADD and len(k.ranges_of(AxisType.REDUCE)) == 1:
+    mulop = k.reduceop.src[0]
+    while mulop.op is Ops.CAST: mulop = mulop.src[0]
+    candidate_output_rngs = set(k._globalizable_rngs()) | {r for r in k.ranges_of(AxisType.GLOBAL) if r in k._output_rngs()}
+    output_axes = [axis for axis in k.axes_of(AxisType.GLOBAL, AxisType.LOOP) if k.rngs[axis] in candidate_output_rngs]
+    if mulop.op is Ops.MUL and len(output_axes) == 2 and all(_contains_index(src) for src in mulop.src):
+      group_amt = dualmv_policy["group"]
+      local_amt = dualmv_policy["local"]
+      max_threads = dualmv_policy["max_threads"]
+      reduce_rng = k.ranges_of(AxisType.REDUCE)[0]
+      if all(isinstance(k.full_shape[axis], int) for axis in output_axes):
+        output_axes = sorted(output_axes, key=lambda axis: k.full_shape[axis])
+      else:
+        output_axes = []
+      if len(output_axes) == 2:
+        small_axis, large_axis = output_axes
+        small_candidates = [dualmv_policy["small_upcast"]] if dualmv_policy["small_upcast"] is not None else [2,3,4,6]
+        large_candidates = [dualmv_policy["large_upcast"]] if dualmv_policy["large_upcast"] is not None else [4,2,8]
+        small_upcast = _pick_divisor(k.full_shape[small_axis], small_candidates)
+        large_upcast = _pick_divisor(k.full_shape[large_axis], large_candidates)
+        large_post_upcast = None if large_upcast is None else k.full_shape[large_axis] // large_upcast
+        if small_upcast is not None and large_upcast is not None and large_post_upcast is not None and \
+          reduce_rng.src[0].divides(group_amt) is not None and large_post_upcast % local_amt == 0 and group_amt * local_amt <= max_threads:
+          tk = k.copy()
+          try:
+            tk.apply_opt(Opt(OptOps.UPCAST, small_axis, small_upcast))
+            tk.apply_opt(Opt(OptOps.UPCAST, large_axis, large_upcast))
+            tk.apply_opt(Opt(OptOps.GROUP, 0, group_amt))
+            tk.apply_opt(Opt(OptOps.LOCAL, large_axis, local_amt))
+            return tk
+          except KernelOptError:
+            pass
 
   # are we grouping? (requires local shape support)
   if resolve(prod(k.output_shape[i] for i in k.upcastable_dims) <= (240 if NOLOCALS else 2048), False):
